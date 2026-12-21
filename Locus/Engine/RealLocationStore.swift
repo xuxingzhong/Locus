@@ -7,7 +7,6 @@ import Foundation
 @MainActor
 final class RealLocationStore: NSObject, ObservableObject, CLLocationManagerDelegate {
     static let shared = RealLocationStore()
-    static let smoothRestoreKey = "locus.restore.useNearbyTransition"
 
     struct SavedPoint: Codable, Equatable {
         enum Source: String, Codable {
@@ -40,10 +39,6 @@ final class RealLocationStore: NSObject, ObservableObject, CLLocationManagerDele
     private var candidate: CLLocation?
     private var frozen = false
 
-    /// An automatic snapshot cannot be assumed to describe a moving phone
-    /// indefinitely. Manual coordinates are explicitly maintained by the user.
-    private let maximumAutomaticAge: TimeInterval = 30 * 60
-
     override init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
            let legacy = try? JSONDecoder().decode(SavedPoint.self, from: data) {
@@ -65,22 +60,6 @@ final class RealLocationStore: NSObject, ObservableObject, CLLocationManagerDele
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = kCLDistanceFilterNone
         manager.pausesLocationUpdatesAutomatically = false
-    }
-
-    var canUseForRecovery: Bool {
-        guard let saved, CLLocationCoordinate2DIsValid(saved.coordinate) else { return false }
-        if saved.source == .manual { return true }
-        let age = Date().timeIntervalSince(saved.capturedAt)
-        return age >= 0 && age <= maximumAutomaticAge
-    }
-
-    var recoveryCoordinate: CLLocationCoordinate2D? {
-        canUseForRecovery ? saved?.coordinate : nil
-    }
-
-    var isAutomaticSnapshotExpired: Bool {
-        guard saved?.source == .automatic else { return false }
-        return !canUseForRecovery
     }
 
     /// Called when the map first appears. Never silently replace a manual

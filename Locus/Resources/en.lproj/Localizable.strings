@@ -100,7 +100,6 @@
 "Drive" = "Drive";
 
 "Real Location" = "Real Location";
-"Restore Location" = "Restore Location";
 "Connect LocalDevVPN before teleporting." = "Connect LocalDevVPN before teleporting.";
 "Connection Diagnostics" = "Connection Diagnostics";
 "RPPairing" = "RPPairing";
@@ -123,12 +122,7 @@
 "No active simulation session." = "No active simulation session.";
 "Locus spoof dropped" = "Locus spoof dropped";
 
-"Restoring…" = "Restoring…";
-"Location Restored" = "Location Restored";
-"Restore Failed" = "Restore Failed";
-"Waiting for Real Location…" = "Waiting for Real Location…";
-"Waiting…" = "Waiting…";
-"Timed out waiting for a fresh real location fix." = "Timed out waiting for a fresh real location fix.";
+"Restore Failed" = "Stop Failed";
 
 "Software Update" = "Software Update";
 "Current Version" = "Current Version";
@@ -146,18 +140,12 @@
 "LocalDevVPN configuration hint" = "If the default LocalDevVPN configuration cannot connect, set Tunnel IP to 10.7.0.2/30 and Device IP to 10.7.0.1/32. Keep Locus Device Tunnel IP at 10.7.0.1.";
 
 /* Location recovery (v1.0.7) */
-"Real location for recovery" = "Real location for recovery";
 "Not saved" = "Not saved";
 "Automatically captured" = "Automatically captured";
 "Manually selected" = "Manually selected";
-"Expired snapshot — choose a location or recapture" = "Expired snapshot — choose a location or recapture";
-"Usable for nearby restore" = "Usable for nearby restore";
-"Not yet trusted for nearby restore" = "Not yet trusted for nearby restore";
 "Search or edit real location" = "Search or edit real location";
 "Capture current real position" = "Capture current real position";
 "Capturing precise location…" = "Capturing precise location…";
-"Use nearby transition before restoring" = "Use nearby transition before restoring";
-"Auto-capture requires a fresh, precise, non-simulated position before spoofing. Search to edit the place name and coordinate together. A manual location stays until changed; update it after travelling." = "Auto-capture requires a fresh, precise, non-simulated position before spoofing. Search to edit the place name and coordinate together. A manual location stays until changed; update it after travelling.";
 "Precise Location is required to capture a real position." = "Precise Location is required to capture a real position.";
 "Enable location access in iOS Settings or choose an address manually." = "Enable location access in iOS Settings or choose an address manually.";
 "Current position (resolving address…)" = "Current position (resolving address…)";
@@ -173,34 +161,25 @@
 "No matching places found. Try a more complete address." = "No matching places found. Try a more complete address.";
 "Location waypoints, favorites and recents stay in UserDefaults. Address lookup and place search use Apple's location and map services. No Locus analytics or accounts." = "Location waypoints, favorites and recents stay in UserDefaults. Address lookup and place search use Apple's location and map services. No Locus analytics or accounts.";
 
-/* Smart recovery v1.0.8 */
-"Location Not Confirmed" = "Location Not Confirmed";
 "Clearing the simulated location…" = "Clearing the simulated location…";
-"DVT clear failed; no new location was injected." = "DVT clear failed; no new location was injected.";
-"Checking fresh locations for up to 30 seconds…" = "Checking fresh locations for up to 30 seconds…";
-"Old and new locations alternate; attempting one nearby transition…" = "Old and new locations alternate; attempting one nearby transition…";
-"Checking location again after nearby transition…" = "Checking location again after nearby transition…";
-"Nearby recovery failed; the real position remains unconfirmed." = "Nearby recovery failed; the real position remains unconfirmed.";
-"A fresh location was confirmed after one nearby transition. Other apps may refresh later." = "A fresh location was confirmed after one nearby transition. Other apps may refresh later.";
 "A fresh location was confirmed locally. Other apps may refresh later." = "A fresh location was confirmed locally. Other apps may refresh later.";
-"Still unable to verify real location after nearby transition. No further attempts were made." = "Still unable to verify real location after nearby transition. No further attempts were made.";
-"Unable to verify real location. No second simulation was attempted." = "Unable to verify real location. No second simulation was attempted.";
 "Location is not verified yet; restore or restart the device first." = "Location is not verified yet; restore or restart the device first.";
 "Latest confirmed real location" = "Latest confirmed real location";
 "Manual backup location" = "Manual backup location";
 "Not set" = "Not set";
-"Try one nearby transition when locations oscillate" = "Try one nearby transition when locations oscillate";
-"Recovery first clears simulation and checks fresh fixes. A manual backup is never used automatically; update it after travelling." = "Recovery first clears simulation and checks fresh fixes. A manual backup is never used automatically; update it after travelling.";
 "Restore using manual backup" = "Restore using manual backup";
-"Normal restore never guesses a real coordinate. Manual backup is an explicit fallback and can be stale; Locus cannot reset other apps' own caches." = "Normal restore never guesses a real coordinate. Manual backup is an explicit fallback and can be stale; Locus cannot reset other apps' own caches.";
 
-/* Verified real-fix final reset */
-"Fresh real location captured. Reapplying it and clearing simulation again…" = "Fresh real location captured. Reapplying it and clearing simulation again…";
-"The captured real location is no longer fresh. Final reset was skipped." = "The captured real location is no longer fresh. Final reset was skipped.";
-"The final real-location reset failed. Third-party apps may still show the previous position." = "The final real-location reset failed. Third-party apps may still show the previous position.";
-"Real location confirmed after rescue; the final set-and-clear completed. Other apps may still cache old positions." = "Real location confirmed after rescue; the final set-and-clear completed. Other apps may still cache old positions.";
-"Real location confirmed; the final set-and-clear completed. Other apps may still cache old positions." = "Real location confirmed; the final set-and-clear completed. Other apps may still cache old positions.";
-"After confirming a fresh real position, recovery always briefly re-applies it and clears simulation once more. The toggle only controls an extra rescue for oscillating locations. Manual backup is never used automatically." = "After confirming a fresh real position, recovery always briefly re-applies it and clears simulation once more. The toggle only controls an extra rescue for oscillating locations. Manual backup is never used automatically.";
-
-/* Post-clear CoreLocation diagnostics */
-"Location observation counts: %d received, %d fresh, %d candidates, %d old or simulated, %d missing source, %d low accuracy, %d stale or duplicate." = "Location observation counts: %d received, %d fresh, %d candidates, %d old or simulated, %d missing source, %d low accuracy, %d stale or duplicate.";
+/* Stop and manual recovery */
+"Stop Simulation" = "Stop Simulation";
+"Stopping…" = "Stopping…";
+"Simulation Stopped" = "Simulation Stopped";
+"Using the backup location for 10 seconds before clearing…" = "Using the backup location for 10 seconds before clearing…";
+"Could not confirm the stop. Check LocalDevVPN and retry." = "Could not confirm the stop. Check LocalDevVPN and retry.";
+"Simulation stopped. Other apps may take time to refresh." = "Simulation stopped. Other apps may take time to refresh.";
+"Simulation stopped. A fresh location has not been confirmed." = "Simulation stopped. A fresh location has not been confirmed.";
+"Saved Locations" = "Saved Locations";
+"The backup is only used when you choose it. Update it after travelling." = "The backup is only used when you choose it. Update it after travelling.";
+"Stop clears the simulation and closes the connection. If a location stays stuck, retry here. Manual recovery simulates the backup for 10 seconds before clearing." = "Stop clears the simulation and closes the connection. If a location stays stuck, retry here. Manual recovery simulates the backup for 10 seconds before clearing.";
+"Location Recovery" = "Location Recovery";
+"Clear Simulated Location Again" = "Clear Simulated Location Again";
+"Wait for the current location operation to finish." = "Wait for the current location operation to finish.";

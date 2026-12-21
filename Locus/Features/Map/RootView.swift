@@ -60,13 +60,7 @@ struct StatusBarView: View {
         case .reconnecting:
             return .status("Reconnecting…")
         case .restoring:
-            return .status("Restoring…")
-        case .waitingForRealLocation:
-            return .status("Waiting for Real Location…")
-        case .restored:
-            return .status("Location Restored")
-        case .restoreUnconfirmed:
-            return .status("Location Not Confirmed")
+            return .status("Stopping…")
         case .restoreFailed:
             return .status("Restore Failed")
         case .dropped(let reason):
@@ -83,8 +77,7 @@ struct StatusBarView: View {
         case .status:
             switch session.status {
             case .active: return LocusTheme.statusGood
-            case .connecting, .reconnecting, .restoring, .waitingForRealLocation, .restoreUnconfirmed: return LocusTheme.statusWarn
-            case .restored: return LocusTheme.statusGood
+            case .connecting, .reconnecting, .restoring: return LocusTheme.statusWarn
             case .restoreFailed, .dropped: return LocusTheme.statusBad
             case .idle: return Color.primary.opacity(0.55)
             }
@@ -93,7 +86,7 @@ struct StatusBarView: View {
 
     private var title: String {
         switch display {
-        case .notSpoofing: return "Real Location"
+        case .notSpoofing: return session.restoreDetail == nil ? "Not Spoofing" : "Simulation Stopped"
         case .connectVPN: return "Connect LocalDevVPN"
         case .status(let text): return text
         }
@@ -137,7 +130,7 @@ struct StatusBarView: View {
                 .frame(width: 8, height: 8)
                 .shadow(color: color.opacity(0.7), radius: 4)
 
-            Text(title)
+            Text(LocalizedStringKey(title))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
 
@@ -236,12 +229,12 @@ struct BottomControlsView: View {
                         session.stop(pairing: pairing)
                     } label: {
                         HStack(spacing: 6) {
-                            if session.status == .restoring || session.status == .waitingForRealLocation {
+                            if session.status == .restoring {
                                 ProgressView()
                                     .controlSize(.small)
                                     .tint(.white)
                             }
-                            Text(session.status == .waitingForRealLocation ? "Waiting…" : (session.status == .restoring ? "Restoring…" : "Restore Location"))
+                            Text(LocalizedStringKey(session.status == .restoring ? "Stopping…" : "Stop Simulation"))
                         }
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
@@ -252,7 +245,7 @@ struct BottomControlsView: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(session.status == .restoring || session.status == .waitingForRealLocation)
+                    .disabled(session.isBusy || session.isPreparingForUpdate)
                 } else {
                     Button {
                         guard let pin = session.pin else {

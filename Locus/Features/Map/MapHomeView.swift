@@ -127,6 +127,11 @@ struct MapHomeView: View {
                 session.startLocationUpdates()
             }
         }
+        .onChange(of: session.status) { old, new in
+            guard old == .restoring, new == .idle else { return }
+            pinSelected = false
+            position = .userLocation(fallback: .automatic)
+        }
         .onChange(of: session.pin?.latitude) { _, newValue in
             if newValue == nil { pinSelected = false }
         }

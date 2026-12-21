@@ -51,9 +51,6 @@ enum SpoofStatus: Equatable {
     case active
     case reconnecting
     case restoring
-    case waitingForRealLocation
-    case restored
-    case restoreUnconfirmed
     case restoreFailed(String)
     case dropped(String)
 
@@ -63,10 +60,7 @@ enum SpoofStatus: Equatable {
         case .connecting: return "Starting…"
         case .active: return "Spoofing"
         case .reconnecting: return "Reconnecting…"
-        case .restoring: return "Restoring…"
-        case .waitingForRealLocation: return "Waiting for Real Location…"
-        case .restored: return "Location Restored"
-        case .restoreUnconfirmed: return "Location Not Confirmed"
+        case .restoring: return "Stopping…"
         case .restoreFailed: return "Restore Failed"
         case .dropped: return "Interrupted"
         }
@@ -105,7 +99,7 @@ final class SpoofSession: ObservableObject {
     private var joystickVector: CGVector = .zero
     private let locationKeeper = BackgroundKeepAlive()
     private let realLocationStore = RealLocationStore.shared
-    private let recoveryMonitor = RecoveryLocationMonitor()
+    private var snapshotTask: Task<Void, Never>?
 
     private let favoritesKey = "locus.favorites"
     private let recentsKey = "locus.recents"
@@ -146,13 +140,13 @@ final class SpoofSession: ObservableObject {
         if case .active = status { return true }
         if case .reconnecting = status { return true }
         if case .restoring = status { return true }
-        if case .waitingForRealLocation = status { return true }
         if case .restoreFailed = status { return true }
+        if status.isDropped { return simulated != nil }
         return false
     }
 
     func teleport(to coordinate: CLLocationCoordinate2D, pairing: PairingStore) {
-        guard !isBusy && status != .restoring && status != .waitingForRealLocation else {
+        guard !isBusy, !isPreparingForUpdate, status != .restoring else {
             lastError = "Wait for the current location operation to finish."
             return
         }
@@ -173,252 +167,73 @@ final class SpoofSession: ObservableObject {
         apply(coordinate, pairing: pairing, markRecent: true)
     }
 
-    /// Normal recovery first clears the active DVT channel, THEN evaluates
-    /// fresh CoreLocation fixes. After a real fix is confirmed, ALWAYS
-    /// briefly inject that current position and clear it again, including
-    /// when no oscillation was observed. The optional oscillation rescue is
-    /// separate. Manual backup is only used when explicitly requested.
+    /// Stop all writers before the DVT clear. Only the explicit Settings action
+    /// may set a backup point. A normal stop never sends another location.
     func stop(pairing: PairingStore, useManualBackup: Bool = false) {
-        guard !isBusy && status != .restoring && status != .waitingForRealLocation else { return }
-
-        // Disarm queued writes, route/joystick and all health/resend timers.
+        guard !isBusy, !isPreparingForUpdate, status != .restoring else { return }
         simulationGeneration &+= 1
-        let restoreGeneration = simulationGeneration
+        let generation = simulationGeneration
+        snapshotTask?.cancel()
         routeTask?.cancel()
         routeTask = nil
         stopJoystick()
         stopResend()
         stopHealth()
 
-        let oldSimulated = simulated.map {
-            ChinaCoordinateTransform.injectionCoordinate(from: $0)
-        } ?? lastInjectedCoordinate
-        let manualBackup = useManualBackup ? realLocationStore.manualBackup?.coordinate : nil
-        let allowSmartRescue =
-            (UserDefaults.standard.object(forKey: RealLocationStore.smoothRestoreKey) as? Bool ?? true)
-            && !useManualBackup
-
-        status = .restoring
+        let previous = lastInjectedCoordinate
+        let backup = useManualBackup ? realLocationStore.manualBackup?.coordinate : nil
+        let path = pairing.pairingPath
+        let ip = TunnelConfig.targetIP
+        realLocationStore.freezeBeforeSimulation()
+        beginBackground()
         isBusy = true
-        restoreDetail = String(localized: "Clearing the simulated location…")
+        status = .restoring
         lastError = nil
-
-        let pairingPath = pairing.pairingPath
-        let deviceIP = TunnelConfig.targetIP
+        restoreDetail = backup == nil
+            ? String(localized: "Clearing the simulated location…")
+            : String(localized: "Using the backup location for 10 seconds before clearing…")
 
         Task {
-            // Do not inject the v1.0.7 saved automatic coordinate here: it
-            // might be obsolete because the user has physically moved.
-            let cleared = await Task.detached(priority: .userInitiated) {
-                if let manualBackup {
-                    // Explicit manual fallback must also work when the former
-                    // DVT channel was already lost or the app was relaunched.
+            let result = await Task.detached(priority: .userInitiated) {
+                if let backup {
                     return LocationEngine.transitionNearAndClear(
-                        coordinate: manualBackup,
-                        pairingPath: pairingPath,
-                        deviceIP: deviceIP
+                        coordinate: backup, pairingPath: path, deviceIP: ip
                     )
                 }
-                return LocationEngine.clear(
-                    pairingPath: pairingPath,
-                    deviceIP: deviceIP
-                )
+                return LocationEngine.clear(pairingPath: path, deviceIP: ip)
             }.value
-            guard restoreGeneration == simulationGeneration else { return }
-
-            switch cleared {
+            guard generation == simulationGeneration else { return }
+            endBackground()
+            isBusy = false
+            switch result {
             case .failure(let error):
-                isBusy = false
                 status = .restoreFailed(error.localizedDescription)
                 lastError = error.localizedDescription
-                restoreDetail = String(localized: "DVT clear failed; no new location was injected.")
-                return
-
+                restoreDetail = String(localized: "Could not confirm the stop. Check LocalDevVPN and retry.")
             case .success:
-                status = .waitingForRealLocation
-                restoreDetail = String(localized: "Checking fresh locations for up to 30 seconds…")
-                let first = await recoveryMonitor.observe(
-                    previousSimulated: oldSimulated,
-                    timeout: 30
-                )
-                guard restoreGeneration == simulationGeneration else { return }
-                NSLog("[Locus] First post-clear observation: %@", describe(first.outcome))
-
-                switch first.outcome {
-                case .stable(let fix):
-                    await resetAtConfirmedRealLocation(
-                        fix,
-                        pairingPath: pairingPath,
-                        deviceIP: deviceIP,
-                        restoreGeneration: restoreGeneration,
-                        usedRescue: false
-                    )
-
-                case .oscillating(let candidate):
-                    guard allowSmartRescue,
-                          LocalDevVPN.isConnected,
-                          Date().timeIntervalSince(candidate.timestamp) <= 5 else {
-                        finishRestore(verified: nil, usedRescue: false)
-                        appendObservationDetails(first)
-                        return
-                    }
-
-                    status = .restoring
-                    restoreDetail = String(localized: "Old and new locations alternate; attempting one nearby transition…")
-                    // Do not mark the candidate as trusted yet. It merely
-                    // provides a plausible rescue waypoint, not verified GPS.
-                    let rescued = await Task.detached(priority: .userInitiated) {
-                        LocationEngine.transitionNearAndClear(
-                            coordinate: candidate.coordinate,
-                            pairingPath: pairingPath,
-                            deviceIP: deviceIP
-                        )
-                    }.value
-                    guard restoreGeneration == simulationGeneration else { return }
-
-                    switch rescued {
-                    case .success:
-                        status = .waitingForRealLocation
-                        restoreDetail = String(localized: "Checking location again after nearby transition…")
-                        let second = await recoveryMonitor.observe(
-                            previousSimulated: oldSimulated,
-                            timeout: 20
-                        )
-                        guard restoreGeneration == simulationGeneration else { return }
-                        NSLog("[Locus] Second post-clear observation: %@", describe(second.outcome))
-                        if case .stable(let fix) = second.outcome {
-                            await resetAtConfirmedRealLocation(
-                                fix,
-                                pairingPath: pairingPath,
-                                deviceIP: deviceIP,
-                                restoreGeneration: restoreGeneration,
-                                usedRescue: true
-                            )
-                        } else {
-                            finishRestore(verified: nil, usedRescue: true)
-                            appendObservationDetails(second)
-                        }
-
-                    case .failure(let error):
-                        NSLog("[Locus] Nearby rescue failed: %@", error.localizedDescription)
-                        // The first DVT clear succeeded. We cannot infer
-                        // restoration failed globally from this second error.
-                        finishRestore(verified: nil, usedRescue: true)
-                        restoreDetail = String(localized: "Nearby recovery failed; the real position remains unconfirmed.")
-                    }
-
-                case .unconfirmed:
-                    // No trustworthy candidate => do NOT re-inject a guessed
-                    // or stale coordinate. Report diagnostics for the next test.
-                    finishRestore(verified: nil, usedRescue: false)
-                    appendObservationDetails(first)
-                }
+                simulated = nil
+                status = .idle
+                restoreDetail = String(localized: "Simulation stopped. Other apps may take time to refresh.")
+                locationKeeper.refresh()
+                refreshSnapshot(after: previous, generation: generation)
             }
         }
     }
 
-    /// Once the fresh real-world fix has passed the existing stability checks,
-    /// always force a final set-to-real -> hold -> clear sequence. This may
-    /// refresh locationd for clients still showing an older injected fix, but
-    /// cannot invalidate third-party apps' own location caches.
-    private func resetAtConfirmedRealLocation(
-        _ fix: CLLocation,
-        pairingPath: String,
-        deviceIP: String,
-        restoreGeneration: UInt64,
-        usedRescue: Bool
-    ) async {
-        guard restoreGeneration == simulationGeneration else { return }
-
-        // Fail closed: never use a stale/mocked fix (nor an old saved/manual
-        // waypoint) to perform the automatic final reset.
-        guard CLLocationCoordinate2DIsValid(fix.coordinate),
-              fix.horizontalAccuracy > 0,
-              fix.horizontalAccuracy <= 100,
-              fix.sourceInformation?.isSimulatedBySoftware != true,
-              fix.sourceInformation?.isProducedByAccessory != true,
-              abs(fix.timestamp.timeIntervalSinceNow) <= 5 else {
-            finishRestore(verified: nil, usedRescue: usedRescue)
-            restoreDetail = String(localized: "The captured real location is no longer fresh. Final reset was skipped.")
-            return
-        }
-
-        status = .restoring
-        restoreDetail = String(localized: "Fresh real location captured. Reapplying it and clearing simulation again…")
-        NSLog("[Locus] Verified a fresh real fix; performing mandatory final set-and-clear")
-
-        // The engine serializes all DVT operations. Keep the session open for
-        // its bounded hold, then clear on the SAME session before reporting
-        // completion. Run off the main actor so the UI remains responsive.
-        let result = await Task.detached(priority: .userInitiated) {
-            LocationEngine.transitionNearAndClear(
-                coordinate: fix.coordinate,
-                pairingPath: pairingPath,
-                deviceIP: deviceIP
-            )
-        }.value
-        guard restoreGeneration == simulationGeneration else { return }
-
-        switch result {
-        case .success:
-            finishRestore(verified: fix, usedRescue: usedRescue)
-        case .failure(let error):
-            NSLog("[Locus] Mandatory final set-and-clear failed: %@", error.localizedDescription)
-            finishRestore(verified: nil, usedRescue: usedRescue)
-            lastError = error.localizedDescription
-            restoreDetail = String(localized: "The final real-location reset failed. Third-party apps may still show the previous position.")
-        }
-    }
-
-    /// Expose why a restore did not reach the second simulated location.
-    /// Counts contain no coordinates and are safe to show on the settings page.
-    private func appendObservationDetails(_ observation: RecoveryLocationMonitor.Observation) {
-        let counts = String(
-            format: String(localized: "Location observation counts: %d received, %d fresh, %d candidates, %d old or simulated, %d missing source, %d low accuracy, %d stale or duplicate."),
-            observation.rawFixes,
-            observation.totalFixes,
-            observation.freshCandidates,
-            observation.oldSimulatedFixes,
-            observation.missingSourceFixes,
-            observation.poorAccuracyFixes,
-            observation.staleOrDuplicateFixes
-        )
-        restoreDetail = (restoreDetail ?? "") + "\n" + counts
-    }
-
-    private func describe(_ outcome: RecoveryLocationMonitor.Outcome) -> String {
-        switch outcome {
-        case .stable: return "stable-candidate"
-        case .oscillating: return "old-new-oscillation"
-        case .unconfirmed: return "unconfirmed"
-        }
-    }
-
-    private func finishRestore(verified: CLLocation?, usedRescue: Bool) {
-        isBusy = false
-        simulated = nil
-        endBackground()
-        locationKeeper.refresh()
-
-        if let verified {
-            realLocationStore.acceptConfirmedRecovery(verified)
-            clearRememberedInjection()
-            status = .restored
-            restoreDetail = usedRescue
-                ? String(localized: "Real location confirmed after rescue; the final set-and-clear completed. Other apps may still cache old positions.")
-                : String(localized: "Real location confirmed; the final set-and-clear completed. Other apps may still cache old positions.")
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                guard let self, self.status == .restored else { return }
-                self.status = .idle
+    /// Read-only. Never hold the controls or reuse a sample from a later run.
+    private func refreshSnapshot(after previous: CLLocationCoordinate2D?, generation: UInt64) {
+        snapshotTask = Task { [weak self] in
+            let monitor = RecoveryLocationMonitor()
+            let observation = await monitor.observe(previousSimulated: previous)
+            guard let self, !Task.isCancelled, generation == self.simulationGeneration,
+                  self.status == .idle, self.simulated == nil else { return }
+            if case .stable(let fix) = observation.outcome {
+                self.clearRememberedInjection()
+                self.realLocationStore.acceptConfirmedRecovery(fix)
+                self.restoreDetail = String(localized: "A fresh location was confirmed locally. Other apps may refresh later.")
+            } else {
+                self.restoreDetail = String(localized: "Simulation stopped. A fresh location has not been confirmed.")
             }
-        } else {
-            // Do NOT thaw RealLocationStore: if the OS still uses the spoof
-            // location its subsequent callbacks must not poison auto location.
-            status = .restoreUnconfirmed
-            restoreDetail = usedRescue
-                ? String(localized: "Still unable to verify real location after nearby transition. No further attempts were made.")
-                : String(localized: "Unable to verify real location. No second simulation was attempted.")
         }
     }
 
@@ -430,6 +245,7 @@ final class SpoofSession: ObservableObject {
         guard !isPreparingForUpdate else { return .success(()) }
         guard !isBusy else { return .failure(.notActive) }
         isPreparingForUpdate = true
+        snapshotTask?.cancel()
         simulationGeneration &+= 1
         routeTask?.cancel()
         routeTask = nil
@@ -476,6 +292,7 @@ final class SpoofSession: ObservableObject {
     }
 
     func startJoystick(pairing: PairingStore) {
+        guard !isBusy, !isPreparingForUpdate else { return }
         guard pairing.hasPairingFile else {
             lastError = "Import an RPPairing file in Settings first."
             return
@@ -509,16 +326,14 @@ final class SpoofSession: ObservableObject {
     }
 
     func followRoute(_ coordinates: [CLLocationCoordinate2D], pairing: PairingStore) {
-        guard pairing.hasPairingFile, coordinates.count >= 2 else { return }
+        guard !isBusy, !isPreparingForUpdate, pairing.hasPairingFile, coordinates.count >= 2 else { return }
         routeTask?.cancel()
         stopJoystick()
         let mode = travelMode
         routeTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             var previous = coordinates[0]
-            await MainActor.run {
-                self.apply(previous, pairing: pairing, markRecent: true)
-            }
+            self.apply(previous, pairing: pairing, markRecent: true)
             for next in coordinates.dropFirst() {
                 if Task.isCancelled { break }
                 let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
@@ -622,7 +437,8 @@ final class SpoofSession: ObservableObject {
     }
 
     private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore, markRecent: Bool) {
-        guard status != .restoring && status != .waitingForRealLocation else { return }
+        guard !isPreparingForUpdate, status != .restoring else { return }
+        snapshotTask?.cancel()
         // Route playback and joystick can bypass teleport(), so freeze before
         // every first injection, not only at the teleport button.
         if simulated == nil { realLocationStore.freezeBeforeSimulation() }
@@ -669,7 +485,7 @@ final class SpoofSession: ObservableObject {
                 postDropNotification(error.localizedDescription)
             } else {
                 status = .idle
-                realLocationStore.resumeAfterFailedSimulationStart()
+                if lastInjectedCoordinate == nil { realLocationStore.resumeAfterFailedSimulationStart() }
             }
         }
     }

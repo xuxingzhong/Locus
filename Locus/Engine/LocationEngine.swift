@@ -91,54 +91,22 @@ enum LocationEngine {
         return result
     }
 
-    static func clear(
-        pairingPath: String,
-        deviceIP: String,
-        settlingNear: CLLocationCoordinate2D? = nil
-    ) -> Result<Void, LocationEngineError> {
-        var result: Result<Void, LocationEngineError> = .failure(.locationClear)
+    /// Clear the original channel once and release it immediately. Reopening
+    /// a channel is only needed for a retry or a clear after relaunch.
+    static func clear(pairingPath: String, deviceIP: String) -> Result<Void, LocationEngineError> {
         queue.sync {
-            // Clear on the same DVT channel that installed the simulation
-            // BEFORE dropping it. The location simulation service is
-            // connection-scoped; a successful clear on a fresh channel is not
-            // guaranteed to tear down a still-active previous channel.
-            // If the original channel is gone or rejects the clear, fall back
-            // to the standalone fresh-session clear used by pymobiledevice3.
+            let live = locationSimulation != nil
             let startedAt = Date()
-            let hadLiveSession = locationSimulation != nil
-            NSLog("[Locus] DVT restore started; hadLiveSession=%@", hadLiveSession ? "yes" : "no")
-
-            let code: Int32
-            if hadLiveSession {
-                let activeCode = clearLocked(settlingNear: settlingNear)
-                if activeCode == ok {
-                    NSLog("[Locus] DVT clear succeeded on original location session")
-                    code = ok
-                } else {
-                    NSLog("[Locus] Original DVT clear failed code=%d; using fresh-session fallback", activeCode)
-                    code = clearWithFreshSessionLocked(pairingPath: pairingPath, deviceIP: deviceIP)
-                }
-            } else {
-                // No active session (e.g. app relaunched): still allow the
-                // user to send a standalone clear without first teleporting.
-                cleanup()
-                code = clearWithFreshSessionLocked(pairingPath: pairingPath, deviceIP: deviceIP)
-            }
-
-            NSLog(
-                "[Locus] DVT restore finished code=%d duration=%.2fs; clear return does not confirm other apps",
-                code,
-                Date().timeIntervalSince(startedAt)
-            )
-            result = code == ok ? .success(()) : .failure(.from(code: code))
+            let code = live
+                ? clearLocked()
+                : clearWithFreshSessionLocked(pairingPath: pairingPath, deviceIP: deviceIP)
+            NSLog("[Locus] Stop simulation live=%@ code=%d duration=%.2fs",
+                  live ? "yes" : "no", code, Date().timeIntervalSince(startedAt))
+            return code == ok ? .success(()) : .failure(.from(code: code))
         }
-        return result
     }
 
-    /// One bounded post-clear rescue: simulate at a newly observed nearby
-    /// candidate on a fresh DVT channel, hold 10 seconds, then clear that SAME
-    /// channel. Do not use stale saved/manual points in this automatic path.
-    /// All FFI operations are serialized, so timer callbacks cannot interleave.
+    /// Explicit user-selected map point only. Never run this during normal Stop.
     static func transitionNearAndClear(
         coordinate: CLLocationCoordinate2D,
         pairingPath: String,
@@ -150,7 +118,7 @@ enum LocationEngine {
         let target = ChinaCoordinateTransform.injectionCoordinate(from: coordinate)
         var result: Result<Void, LocationEngineError> = .failure(.locationSet)
         queue.sync {
-            NSLog("[Locus] Starting one-time post-clear nearby transition")
+            NSLog("[Locus] Applying manual backup before clear")
             let setCode = setLocked(
                 latitude: target.latitude, longitude: target.longitude,
                 pairingPath: pairingPath, deviceIP: deviceIP
@@ -160,12 +128,12 @@ enum LocationEngine {
                 return
             }
             Thread.sleep(forTimeInterval: 10.0)
-            let clearCode = clearLocked(settlingNear: nil)
+            let clearCode = clearLocked()
             if clearCode == ok {
                 result = .success(())
             } else {
                 // The original channel was released on failure. Try one
-                // standalone clear so we do not leave our rescue simulation up.
+                // standalone clear so we do not leave the manual simulation up.
                 let fallback = clearWithFreshSessionLocked(
                     pairingPath: pairingPath, deviceIP: deviceIP
                 )
@@ -173,7 +141,7 @@ enum LocationEngine {
                     ? .success(())
                     : .failure(.from(code: fallback))
             }
-            NSLog("[Locus] One-time transition/clear finished")
+            NSLog("[Locus] Manual backup clear finished")
         }
         return result
     }
@@ -351,121 +319,63 @@ enum LocationEngine {
         guard let pairingHandle else { return pairingRead }
         defer { rp_pairing_file_free(pairingHandle) }
 
-        func connectAndClear(discoveryTimeout: TimeInterval) -> Int32 {
+        cleanup()
+
+        let remotePairingPort = discoverRemotePairingPort(timeout: 2.5)
+            ?? _lastRemotePairingPort
+            ?? fallbackRemotePairingPort
+        _lastRemotePairingPort = remotePairingPort
+        NSLog("[Locus] Restore real location using Remote Pairing port: %u", remotePairingPort)
+
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(remotePairingPort).bigEndian
+        let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
+        guard inetResult == 1 else { return invalidIP }
+
+        let tunnelError = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                tunnel_create_rppairing(
+                    $0,
+                    socklen_t(MemoryLayout<sockaddr_in>.stride),
+                    "LocusLocationClear",
+                    pairingHandle,
+                    nil,
+                    nil,
+                    &adapter,
+                    &handshake
+                )
+            }
+        }
+        if let tunnelError {
+            idevice_error_free(tunnelError)
             cleanup()
-
-            let remotePairingPort = discoverRemotePairingPort(timeout: discoveryTimeout)
-                ?? _lastRemotePairingPort
-                ?? fallbackRemotePairingPort
-            _lastRemotePairingPort = remotePairingPort
-            NSLog("[Locus] Restore real location using Remote Pairing port: %u", remotePairingPort)
-
-            var address = sockaddr_in()
-            address.sin_family = sa_family_t(AF_INET)
-            address.sin_port = in_port_t(remotePairingPort).bigEndian
-            let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
-            guard inetResult == 1 else { return invalidIP }
-
-            let tunnelError = withUnsafePointer(to: &address) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    tunnel_create_rppairing(
-                        $0,
-                        socklen_t(MemoryLayout<sockaddr_in>.stride),
-                        "LocusLocationClear",
-                        pairingHandle,
-                        nil,
-                        nil,
-                        &adapter,
-                        &handshake
-                    )
-                }
-            }
-            if let tunnelError {
-                idevice_error_free(tunnelError)
-                cleanup()
-                return tunnelCreate
-            }
-
-            if let remoteServerError = remote_server_connect_rsd(adapter, handshake, &remoteServer) {
-                idevice_error_free(remoteServerError)
-                cleanup()
-                return remoteServerCode
-            }
-
-            if let simError = location_simulation_new(remoteServer, &locationSimulation) {
-                idevice_error_free(simError)
-                cleanup()
-                return simulationCreate
-            }
-            remoteServer = nil
-
-            guard let locationSimulation else {
-                cleanup()
-                return simulationCreate
-            }
-
-            // This maps directly to DVT stopLocationSimulation. Do not call
-            // location_simulation_set first: restore must be a clear-only
-            // command on a newly opened service channel.
-            if let clearError = location_simulation_clear(locationSimulation) {
-                idevice_error_free(clearError)
-                cleanup()
-                return locationClear
-            }
-
-            // DVT stopLocationSimulation is not a cross-app acknowledgement.
-            // Give the device time to process the clear before releasing this
-            // fresh channel; this is a bounded settling delay, not proof that
-            // every app has discarded its old location.
-            NSLog("[Locus] DVT clear sent; holding session open for 1.0s")
-            Thread.sleep(forTimeInterval: 1.0)
-            cleanup()
-            NSLog("[Locus] DVT clear session released")
-            return ok
+            return tunnelCreate
         }
 
-        let firstCode = connectAndClear(discoveryTimeout: 2.5)
-        guard firstCode != ok else { return ok }
-        guard firstCode != invalidIP && firstCode != pairingRead else { return firstCode }
+        if let remoteServerError = remote_server_connect_rsd(adapter, handshake, &remoteServer) {
+            idevice_error_free(remoteServerError)
+            cleanup()
+            return remoteServerCode
+        }
 
-        NSLog("[Locus] Initial restore session failed with code %d; retrying fresh clear session", firstCode)
-        Thread.sleep(forTimeInterval: 0.5)
-        return connectAndClear(discoveryTimeout: 3.5)
+        if let simError = location_simulation_new(remoteServer, &locationSimulation) {
+            idevice_error_free(simError)
+            cleanup()
+            return simulationCreate
+        }
+        remoteServer = nil
+
+        return clearLocked()
     }
 
-    /// Stop simulation on the original live DVT channel before disposing it.
-    /// Delay cleanup briefly so the asynchronous device-side transition can
-    /// settle; this is not a guarantee that every client has a real GPS fix.
-    private static func clearLocked(settlingNear: CLLocationCoordinate2D?) -> Int32 {
+    private static func clearLocked() -> Int32 {
+        defer { cleanup() }
         guard let locationSimulation else { return locationClear }
-
-        // Verified manually on iOS 26: reacquiring real GPS after a distant
-        // spoof can improve if we first put the simulated fix near a saved
-        // real-world waypoint. Only try this on the live original DVT session.
-        // Never invent a waypoint or use a simulated CoreLocation callback.
-        if let near = settlingNear, CLLocationCoordinate2DIsValid(near) {
-            let injection = ChinaCoordinateTransform.injectionCoordinate(from: near)
-            if let err = location_simulation_set(
-                locationSimulation,
-                injection.latitude,
-                injection.longitude
-            ) {
-                idevice_error_free(err)
-                NSLog("[Locus] Nearby transition failed; proceeding to DVT clear")
-            } else {
-                NSLog("[Locus] Nearby restore transition accepted; waiting 10s before clear")
-                Thread.sleep(forTimeInterval: 10.0)
-            }
-        }
-
-        if let err = location_simulation_clear(locationSimulation) {
-            idevice_error_free(err)
-            cleanup()
+        if let error = location_simulation_clear(locationSimulation) {
+            idevice_error_free(error)
             return locationClear
         }
-        NSLog("[Locus] Original DVT clear accepted; holding original session open for 1.0s")
-        Thread.sleep(forTimeInterval: 1.0)
-        cleanup()
         return ok
     }
 }

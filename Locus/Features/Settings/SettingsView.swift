@@ -11,11 +11,10 @@ struct SettingsView: View {
     @State private var showNameEasterEgg = false
     @State private var showRealLocationEditor = false
     @StateObject private var realLocation = RealLocationStore.shared
-    @AppStorage(RealLocationStore.smoothRestoreKey) private var useNearbyRestore = true
     @State private var tunnelIP = TunnelConfig.targetIP
     @State private var localDevVPNInstalled = LocalDevVPN.isInstalled
     @State private var diagnosticVPNConnected = LocalDevVPN.isConnected
-    @State private var diagnosticPort = LocationEngine.lastRemotePairingPort
+    @State private var diagnosticPort: UInt16?
     @State private var diagnosticRefreshing = false
     @StateObject private var updates = UpdateManager.shared
     @State private var updateAlert = false
@@ -95,7 +94,7 @@ struct SettingsView: View {
                             .foregroundStyle(LocalDevVPN.isConnected ? LocusTheme.statusGood : LocusTheme.statusWarn)
                     }
                     LabeledContent("Remote Pairing Port") {
-                        Text(LocationEngine.lastRemotePairingPort.map(String.init) ?? "Not discovered yet")
+                        Text(diagnosticPort.map(String.init) ?? "Not discovered yet")
                             .font(.body.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -137,16 +136,6 @@ struct SettingsView: View {
                             Text(snapshot.capturedAt, style: .relative)
                                 .foregroundStyle(.secondary)
                         }
-                        Text(LocalizedStringKey(realLocation.canUseForRecovery
-                             ? "Usable for nearby restore"
-                             : "Expired snapshot — choose a location or recapture"))
-                            .font(.footnote)
-                            .foregroundStyle(realLocation.canUseForRecovery
-                                             ? LocusTheme.statusGood : LocusTheme.statusWarn)
-                    } else {
-                        Text("Not yet trusted for nearby restore")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
                     }
 
                     Button {
@@ -178,12 +167,10 @@ struct SettingsView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-
-                    Toggle("Try one nearby transition when locations oscillate", isOn: $useNearbyRestore)
                 } header: {
-                    Text("Real location for recovery")
+                    Text("Saved Locations")
                 } footer: {
-                    Text("After confirming a fresh real position, recovery always briefly re-applies it and clears simulation once more. The toggle only controls an extra rescue for oscillating locations. Manual backup is never used automatically.")
+                    Text("The backup is only used when you choose it. Update it after travelling.")
                 }
 
                 Section("Connection Diagnostics") {
@@ -199,7 +186,11 @@ struct SettingsView: View {
                             .font(.body.monospacedDigit())
                     }
                     LabeledContent("Developer Tunnel") {
-                        diagnosticValue(LocationEngine.isSessionActive, ready: "Active", notReady: "Inactive")
+                        if session.isBusy {
+                            ProgressView()
+                        } else {
+                            diagnosticValue(LocationEngine.isSessionActive, ready: "Active", notReady: "Inactive")
+                        }
                     }
                     Button {
                         refreshDiagnostics()
@@ -213,7 +204,7 @@ struct SettingsView: View {
                             Label("Run Diagnostics", systemImage: "arrow.clockwise")
                         }
                     }
-                    .disabled(diagnosticRefreshing)
+                    .disabled(diagnosticRefreshing || session.isBusy)
                 }
 
                 Section {
@@ -228,8 +219,7 @@ struct SettingsView: View {
                         !pairing.hasPairingFile
                         || !diagnosticVPNConnected
                         || session.isBusy
-                        || session.status == .restoring
-                        || session.status == .waitingForRealLocation
+                        || session.isPreparingForUpdate
                     )
                     if let manual = realLocation.manualBackup {
                         Button {
@@ -240,8 +230,7 @@ struct SettingsView: View {
                         .disabled(
                             !pairing.hasPairingFile || !diagnosticVPNConnected
                             || session.isBusy
-                            || session.status == .restoring
-                            || session.status == .waitingForRealLocation
+                            || session.isPreparingForUpdate
                         )
                         Text(manual.address)
                             .font(.footnote)
@@ -260,7 +249,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Location Recovery")
                 } footer: {
-                    Text("Normal restore never guesses a real coordinate. Manual backup is an explicit fallback and can be stale; Locus cannot reset other apps' own caches.")
+                    Text("Stop clears the simulation and closes the connection. If a location stays stuck, retry here. Manual recovery simulates the backup for 10 seconds before clearing.")
                 }
 
                 Section {
@@ -375,7 +364,7 @@ struct SettingsView: View {
             .onAppear {
                 localDevVPNInstalled = LocalDevVPN.isInstalled
                 diagnosticVPNConnected = LocalDevVPN.isConnected
-                diagnosticPort = LocationEngine.lastRemotePairingPort
+                if !session.isBusy { diagnosticPort = LocationEngine.lastRemotePairingPort }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
